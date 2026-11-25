@@ -603,6 +603,26 @@ def check_ending(job):
             raise ValueError("Voice cut must be after 0.5 s")
     return round(hold, 2), cut
 
+ANKLE_SHARE = 0.35   # a single-leg balance: the lowest part of the stance kept in frame (shin, standing ankle, foot and the pad)
+
+def hold_fit(path, spans, sw, sh, g, focus=None):
+    """A hold (isometric, Nick Nov 24). The stance is found across the whole clip (stepping onto and off the pad).
+    focus "ankle" (a single-leg balance; Nick: "the standing ankle is isometric... frame on the standing ankle and foot on the pad.
+    Keep following movement when another limb is clearly moving"): the standing ankle and foot on the pad, joined with any limb
+    clearly moving in the window. Other holds: the whole stance, joined with the window's movement. Never refused for being still."""
+    whole_clip = [(0.0, max(0.5, duration(path)))]
+    stance_rows, moving_rows = movement_rows(path, whole_clip), movement_rows(path, spans)
+    if not stance_rows and not moving_rows:   # no movement anywhere in the clip: the whole picture (stance and pad included)
+        return body_fit((BODY_HEAD_MARGIN, 1.0 - BODY_FEET_MARGIN), (SIDE_MARGIN, 1.0 - SIDE_MARGIN), sw, sh, g["W"], g["WIN"])
+    if stance_rows and focus == "ankle":
+        top, bottom = stance_rows
+        stance_rows = (bottom - ANKLE_SHARE * (bottom - top), bottom)   # the standing ankle and foot on the pad
+    found = [r for r in (stance_rows, moving_rows) if r]
+    rows = (min(r[0] for r in found), max(r[1] for r in found))
+    cs = [c for c in (movement_cols(path, whole_clip), movement_cols(path, spans) if moving_rows else None) if c]
+    cols = (min(c[0] for c in cs), max(c[1] for c in cs)) if cs else None
+    return body_fit(rows, cols, sw, sh, g["W"], g["WIN"])
+
 def banded_fits(srcs, pieces, g):
     """Nick's banded rule (2026-11-04): each clip as large as the whole movement allows inside the clip window, the original design.
     Refuses (nothing made) when Scout can't tell where the person moves: there is no fallback picture. The free framing check
@@ -612,11 +632,21 @@ def banded_fits(srcs, pieces, g):
     # follow, so the whole recording is shown inside the same banded window (blurred copy at the sides, navy bars, captions):
     # never cropped, never a different layout.
     whole = {s["signed_url"] for s, a, z in pieces if s.get("fit_whole") is True}
+    # 2026-11-24 (Nick): "Any exercise labeled hold or any single-leg balance is isometric. There is no big visible movement, the
+    # whole point is stabilizing the ankle. Don't treat a hold as a failed clip. Frame holds on the person's stance and the pad."
+    # Scout marks those parts hold (a single-leg balance also hold_focus "ankle"). Correction (Nick, Nov 24): "in a single-leg balance,
+    # the standing ankle is isometric... frame on the standing ankle and foot on the pad. Keep following movement when another limb is
+    # clearly moving." The stance comes from the WHOLE clip (stepping onto and off the pad); see hold_fit. Never refused for being still.
+    holds = {s["signed_url"]: ("ankle" if s.get("hold_focus") == "ankle" else None) for s, a, z in pieces if s.get("hold") is True}
     for url, path in srcs.items():
         spans = [(a, z) for s, a, z in pieces if s["signed_url"] == url]
         if url in whole:
             sw, sh = video_size(path)
             fits[url] = body_fit((BODY_HEAD_MARGIN, 1.0 - BODY_FEET_MARGIN), (SIDE_MARGIN, 1.0 - SIDE_MARGIN), sw, sh, g["W"], g["WIN"])
+            continue
+        if url in holds:
+            sw, sh = video_size(path)
+            fits[url] = hold_fit(path, spans, sw, sh, g, holds[url])
             continue
         rows = movement_rows(path, spans)
         if not rows:
