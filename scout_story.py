@@ -128,7 +128,7 @@ FONT_NAME = "DejaVu Sans"
 GOLD_ASS = "&H0050BEF2&"                       # #F2BE50 in ASS colour order
 MAX_WORDS = 140
 TALK_MAX_WORDS, TALK_MAX_SECONDS = 650, 180.0
-TALK_MUSIC_VOL = 0.45   # music about 7 dB under his levelled voice before the dip while he speaks   # 2026-11-28 (Nick): a talk is up to 3 minutes of his own words
+TALK_MUSIC_VOL = 0.28   # Nick (Nov 28): 4 dB quieter so his voice is clearly in front: music 8.1 dB under his voice on Day 11 (was 0.45 = 4.0 dB under)   # 2026-11-28 (Nick): a talk is up to 3 minutes of his own words
 
 def video_size(path):
     err = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True, text=True).stderr
