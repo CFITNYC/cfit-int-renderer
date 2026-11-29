@@ -415,9 +415,53 @@ def talk_title(hook):
             best = [l1, l2]
     return best
 
+# ---- Mixed videos (2026-11-29, Nick): parts where he speaks (his voice stays on, captions from his exact words) and parts where
+# he only moves, or a Library clip (Scout's AI voice may narrate). Rule: if he's speaking, his voice stays on. One video, up to 3 minutes,
+# in the order Nick approved (or Scout proposed). Each AI line must end inside its own part: it never talks over him.
+MIXED_MAX_PARTS, MIXED_MAX_WORDS = 12, 900
+
+def check_mixed(job):
+    parts = job.get("parts")
+    if not isinstance(parts, list) or not 1 <= len(parts) <= MIXED_MAX_PARTS:
+        raise ValueError(f"A mixed video has 1-{MIXED_MAX_PARTS} parts")
+    total, segs = 0.0, []
+    for i, p in enumerate(parts):
+        kind = p.get("kind")
+        if kind not in ("voice", "ai"):
+            raise ValueError(f"Part {i + 1}: kind must be voice or ai")
+        a, z = float(p.get("start", -1)), float(p.get("end", -1))
+        if not (0 <= a < z) or z - a < 0.8:
+            raise ValueError(f"Part {i + 1} must be at least 0.8 seconds")
+        if kind == "voice" and p.get("voice_signed_url"):
+            raise ValueError(f"Part {i + 1}: his own voice stays on; no AI voice over it")
+        at = float(p.get("voice_at", 0.2))
+        words = p.get("words") or []
+        if kind == "ai" and words and not p.get("voice_signed_url"):
+            raise ValueError(f"Part {i + 1}: AI caption words need the AI voice")
+        if kind == "ai" and any(float(w.get("end", 0)) + at > z - a + 0.05 for w in words):
+            raise ValueError(f"Part {i + 1}: the AI voice runs past the end of its part (it would talk over the next part); nothing was made")
+        total += z - a
+        segs.append({"role": "part", "kind": kind, "signed_url": p.get("signed_url"), "start": a, "end": z, "fit_whole": p.get("fit") == "whole",
+                     **({"hold": True} if p.get("hold") is True else {}), "words": words, "voice_signed_url": p.get("voice_signed_url"), "voice_at": at})
+    if total > TALK_MAX_SECONDS + 0.001:
+        raise ValueError(f"The mixed video is {total:.1f} s; the most is {TALK_MAX_SECONDS:g} s")
+    return segs
+
+def mixed_words(segs):
+    """Every part's caption words on the story clock (his words where he speaks, the AI's where it narrates)."""
+    out, t = [], 0.0
+    for s in segs:
+        at = 0.0 if s["kind"] == "voice" else float(s.get("voice_at", 0.2))
+        for w in s.get("words") or []:
+            out.append({"start": round(t + at + float(w["start"]), 3), "end": round(t + at + float(w["end"]), 3), "text": w.get("text")})
+        t += float(s["end"]) - float(s["start"])
+    return out
+
 def check_story_v3(job):
     if job.get("mode") != "scout_story_short" or job.get("publishing_enabled") is not False:
         raise ValueError("Private Scout story required")
+    if job.get("mixed") is True:
+        return "long", check_mixed(job), 1, frame_geometry("9:16")
     if job.get("talk") is True:
         return job.get("version") if job.get("version") in VERSION_LIMITS else "long", check_talk(job), 1, frame_geometry("9:16")
     version = job.get("version")
@@ -445,11 +489,12 @@ def check_story_v3(job):
         raise ValueError(f"Story is {total:.1f} s; the most is {most:g} s")
     return version, segs, cuts, frame_geometry(job.get("frame") or "9:16")
 
-def caption_groups(words, max_chars):
-    """Up to 3 words on screen at a time, but only as many as fit the width (long words: 2 or 1)."""
+def caption_groups(words, max_chars, breaks=()):
+    """Up to 3 words on screen at a time, but only as many as fit the width (long words: 2 or 1).
+    breaks (mixed videos only): part changes on the video clock; a caption never carries words across one."""
     groups, cur = [], []
     for w in words:
-        if cur and (len(cur) == 3 or len(" ".join(x[2] for x in cur + [w])) > max_chars):
+        if cur and (len(cur) == 3 or len(" ".join(x[2] for x in cur + [w])) > max_chars or any(cur[-1][1] <= b <= w[0] + 0.001 for b in breaks)):
             groups.append(cur); cur = []
         cur.append(w)
     if cur:
@@ -547,7 +592,7 @@ def tagline_single(text):
     return t
 
 def captions_ass_v3(path, g, words, offset, hook="", payoff="", setup_end=0.0, win_start=0.0, story_len=0.0, video_len=0.0, tagline=None, tag_start=None,
-                    tag_top=None, tag_bottom=None, cap=None):
+                    tag_top=None, tag_bottom=None, cap=None, breaks=()):
     """words: [(start, end, text)] on the voice's own clock; shown on the video clock (offset added).
     Without a voice: hook over the setup, payoff over the win (story clock).
     tagline (1-2 lines): from tag_start (video clock) to the end, the navy bar slides in, then the tagline rises onto it.
@@ -574,7 +619,7 @@ def captions_ass_v3(path, g, words, offset, hook="", payoff="", setup_end=0.0, w
         pos = f"{{\\an5\\pos({(x0 + x1) // 2},{(y0 + y1) // 2})}}"
     if words:
         timed = [(a + offset, z + offset, w) for a, z, w in words]
-        groups = caption_groups(timed, int(cap["chars"]) if cap else g.get("cap_chars", 16))
+        groups = caption_groups(timed, int(cap["chars"]) if cap else g.get("cap_chars", 16), breaks)
         for gi, grp in enumerate(groups):
             hold = groups[gi + 1][0][0] if gi + 1 < len(groups) else video_len
             for k, (a, z, _) in enumerate(grp):
@@ -706,13 +751,18 @@ def render_story_v3(job, get=fetch):
         for s in segs:
             if s["signed_url"] not in srcs:
                 srcs[s["signed_url"]] = t / f"src{len(srcs)}"; get(s["signed_url"], srcs[s["signed_url"]])
-        talk = job.get("talk") is True
+        talk, mixed = job.get("talk") is True, job.get("mixed") is True
         if talk:
             segs[0]["fit_whole"] = True       # shown whole inside the banded window, like an app recording
+        if mixed:                              # one framing per video: shown whole only when every part of that video is a talk to camera
+            moving = {s["signed_url"] for s in segs if not s.get("fit_whole")}
+            for s in segs:
+                if s["signed_url"] in moving:
+                    s["fit_whole"] = False
         pieces = story_pieces(segs, cuts)
         fits = banded_fits(srcs, pieces, g)   # refuses before anything is made if a clip can't be framed
         hook = None
-        if job.get("hook_clip") is True and not talk:      # the hook clip, framed with the same fit as the rest of its video
+        if job.get("hook_clip") is True and not talk and not mixed:      # the hook clip, framed with the same fit as the rest of its video
             given = job.get("hook_pick")      # optional: seconds picked earlier (no measuring here)
             if isinstance(given, dict) and given.get("signed_url") in srcs:
                 hook = {"signed_url": given["signed_url"], "start": float(given["start"]), "end": float(given["start"]) + HOOK_CLIP_SECONDS}
@@ -731,6 +781,9 @@ def render_story_v3(job, get=fetch):
         if talk:                               # his own words, on the talk's clock (0 = the first kept second)
             offset = opening_len
             words = check_words(job.get("words") or [], story_len, TALK_MAX_WORDS)
+        elif mixed:                            # his words and the AI's words, part by part, on the story clock
+            offset = opening_len
+            words = check_words(mixed_words(segs), story_len, MIXED_MAX_WORDS)
         elif audio.get("voice_signed_url"):
             offset = float(audio.get("voice_offset", 0))
             if not 0 <= offset <= opening_len + 0.25:
@@ -740,15 +793,16 @@ def render_story_v3(job, get=fetch):
                 words = [w for w in words if w[1] <= cut + 0.01]
         else:
             offset = opening_len
-        title2 = talk_title(job.get("hook")) if talk else None
+        title2 = talk_title(job.get("hook")) if (talk or mixed) else None
         for name, value in {"title": (title2[0] if title2 else clean(job.get("title"), 40) or "CFIT METHOD"), "series": clean(job.get("series"), 30) or "STAY GROUNDED",
                             "bar": "CFIT METHOD  |  CREATIVE FITNESS NYC"}.items():
             (t / f"{name}.txt").write_text(value)
         if title2 and len(title2) > 1:
             (t / "title2.txt").write_text(title2[1])
-        captions_ass_v3(t / "captions.ass", g, words, offset, "" if (words or talk) else wrap(clean(job.get("hook"), 40)), "" if words else wrap(clean(job.get("payoff"), 48)),
+        captions_ass_v3(t / "captions.ass", g, words, offset, "" if (words or talk or mixed) else wrap(clean(job.get("hook"), 40)), "" if words else wrap(clean(job.get("payoff"), 48)),
                         setup_end, win_start, story_len, video_len, tagline, opening_len + story_len - TAG_SECONDS,
-                        tag_top if tagline else None, tag_bottom if tagline else None, cap=None)
+                        tag_top if tagline else None, tag_bottom if tagline else None, cap=None,
+                        breaks=[opening_len + sum(float(x["end"]) - float(x["start"]) for x in segs[:k]) for k in range(1, len(segs))] if mixed else ())
         W, H, WIN, TOP, BAR, ZONE_Y = g["W"], g["H"], g["WIN"], g["TOP"], g["BAR"], g["ZONE_Y"]
         args = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-filter_complex_threads", "2", "-threads", "1", "-i", str(first)]   # one decoder thread per clip: many clips stay within memory
         for s, a, z in pieces:
@@ -778,14 +832,36 @@ def render_story_v3(job, get=fetch):
         graph = f"[0:v]{fit}[a];{story};[{n + 1}:v]{fit}[c];[a][mid][c]concat=n=3:v=1:a=0,subtitles='{t / 'captions.ass'}'[v]"
         args += ["-filter_complex", graph, "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
                  "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-movflags", "+faststart", str(silent)]
-        made = subprocess.run(args, timeout=900 if talk else 240, capture_output=True)
+        made = subprocess.run(args, timeout=900 if (talk or mixed) else 240, capture_output=True)
         if made.returncode != 0:          # say why instead of a blank failure (a negative code means the system stopped it, usually out of memory)
             raise ValueError(f"The video maker stopped (code {made.returncode}, {n} pieces): {made.stderr[-160:].decode(errors='replace')}")
         vlen = duration(silent)
         # sound: Nick voice at its offset, music low under it (dipping while he speaks), levelled for social media
         voice, music = t / "voice", t / "music"
         mix = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(silent)]
-        if talk:                               # his own sound: the kept seconds of the talk clip, from the story start
+        if mixed:                              # one voice track, part by part: his own sound where he speaks, the AI voice where he only moves
+            pieces_wav = []
+            for i, s0 in enumerate(segs):
+                L, w = float(s0["end"]) - float(s0["start"]), t / f"part{i}.wav"
+                lvl = "aformat=channel_layouts=stereo:sample_rates=48000,loudnorm=I=-16:TP=-2:LRA=11"
+                if s0["kind"] == "voice":
+                    cmd = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-ss", f"{float(s0['start']):.3f}", "-t", f"{L:.3f}", "-i", str(srcs[s0["signed_url"]]), "-vn",
+                           "-af", f"highpass=f=70,{lvl},apad,atrim=0:{L:.3f}", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(w)]
+                elif s0.get("voice_signed_url"):
+                    get(s0["voice_signed_url"], t / f"ai{i}", True); ms_at = int(float(s0.get("voice_at", 0.2)) * 1000)
+                    cmd = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(t / f"ai{i}"),
+                           "-af", f"{lvl},adelay={ms_at}|{ms_at},apad,atrim=0:{L:.3f}", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(w)]
+                else:                          # no AI line fits here: music only
+                    cmd = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate=48000",
+                           "-t", f"{L:.3f}", "-c:a", "pcm_s16le", str(w)]
+                subprocess.run(cmd, check=True, timeout=300, capture_output=True); pieces_wav.append(w)
+            (t / "parts.txt").write_text("".join(f"file '{x}'\n" for x in pieces_wav))
+            subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(t / "parts.txt"), "-c:a", "pcm_s16le", str(t / "voice.wav")],
+                           check=True, timeout=120, capture_output=True)
+            mix += ["-i", str(t / "voice.wav")]
+            if audio.get("music_signed_url"):
+                get(audio["music_signed_url"], music, True); mix += ["-stream_loop", "-1", "-i", str(music)]
+        elif talk:                               # his own sound: the kept seconds of the talk clip, from the story start
             s0 = segs[0]
             subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-ss", f"{float(s0['start']):.3f}", "-t", f"{float(s0['end']) - float(s0['start']):.3f}",
                             "-i", str(srcs[s0["signed_url"]]), "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(t / "voice.wav")], check=True, timeout=300, capture_output=True)
@@ -794,14 +870,14 @@ def render_story_v3(job, get=fetch):
                 get(audio["music_signed_url"], music, True); mix += ["-stream_loop", "-1", "-i", str(music)]
         elif audio.get("voice_signed_url"):
             get(audio["voice_signed_url"], voice, True); mix += ["-i", str(voice)]
-        if not talk and audio.get("music_signed_url"):
+        if not talk and not mixed and audio.get("music_signed_url"):
             get(audio["music_signed_url"], music, True); mix += ["-stream_loop", "-1", "-i", str(music)]
-        has_v, has_m = bool(audio.get("voice_signed_url")) or talk, bool(audio.get("music_signed_url"))
+        has_v, has_m = bool(audio.get("voice_signed_url")) or talk or mixed, bool(audio.get("music_signed_url"))
         ms = int(offset * 1000)
         vcut = f"atrim=0:{cut:.3f},afade=t=out:st={max(0.0, cut - CUT_FADE):.3f}:d={CUT_FADE},asetpts=PTS-STARTPTS," if cut is not None else ""
         fade = f"afade=t=in:d=0.8,afade=t=out:st={max(0.0, vlen - 1.5):.2f}:d=1.5"
         # talk: his phone sound is levelled first (like each music track), and the music sits about 7 dB under it (Nick: 6-8 dB)
-        vt, mvol = ("highpass=f=70,loudnorm=I=-16:TP=-2:LRA=11,", TALK_MUSIC_VOL) if talk else ("", 0.32)
+        vt, mvol = ("highpass=f=70,loudnorm=I=-16:TP=-2:LRA=11,", TALK_MUSIC_VOL) if talk else ("", TALK_MUSIC_VOL) if mixed else ("", 0.32)   # mixed: each part already levelled
         if has_v and has_m:
             f = (f"[1:a]aformat=channel_layouts=stereo,{vt}{vcut}adelay={ms}|{ms},apad[vo];[vo]asplit=2[v1][vsc];"
                  f"[2:a]aformat=channel_layouts=stereo,atrim=0:{vlen:.2f},loudnorm=I=-16:TP=-2:LRA=7,volume={mvol},{fade}[m];[m][vsc]sidechaincompress=threshold=0.1:ratio=1.8:attack=20:release=300[md];"
@@ -813,7 +889,7 @@ def render_story_v3(job, get=fetch):
         else:
             f = f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{vlen:.2f}[a]"
         mix += ["-filter_complex", f, "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", str(out)]
-        subprocess.run(mix, check=True, timeout=600 if talk else 120, capture_output=True)
+        subprocess.run(mix, check=True, timeout=600 if (talk or mixed) else 120, capture_output=True)
         return out.read_bytes()
 
 # ---- Talk mode: the sound of one phone video, small enough for speech-to-text (2026-11-28, Nick) ----
