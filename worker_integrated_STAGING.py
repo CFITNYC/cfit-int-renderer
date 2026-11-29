@@ -8,7 +8,7 @@ from worker_v7_branded_preview_STAGING import branded_preview, download_signed
 from story_visual_sampler import frame_samples
 from worker_autonomous_private_STAGING import render_autonomous
 from scout_branded import scout_branded
-from scout_story import source_check as scout_source_check, render_story as scout_story
+from scout_story import source_check as scout_source_check, render_story as scout_story, talk_audio as scout_talk_audio
 from scout_reframe import reframe_measure, reframe_render
 from scout_framing import framing_check as scout_framing_check
 from intake_trim import intake_trim
@@ -143,6 +143,8 @@ class Handler(BaseHandler):
                 video=private_music_mix(job)
             elif mode == "scout_source_check":
                 return self.answer(200, scout_source_check(job))
+            elif mode == "scout_talk_audio":       # free: the sound of a talk upload for speech-to-text (Nov 28, talk mode)
+                return self.answer(200, scout_talk_audio(job))
             elif mode == "scout_reframe_measure":
                 return self.answer(200, reframe_measure(job))
             elif mode == "scout_framing_check":   # free: the banded framing check and 3 stills (no AI, no voice)

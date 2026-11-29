@@ -14,7 +14,7 @@ FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 HOST = "hszormivkbqvpfgfhktm.supabase.co"
 SOURCE_BUCKETS = {"cfit-exercise-videos", "cfit-social-exports"}
 AUDIO_BUCKETS = {"cfit-int-private-audio", "cfit-social-exports"}   # music tracks; Scout's saved voice reads
-MAX_SOURCE_BYTES = 200_000_000
+MAX_SOURCE_BYTES = 262_144_000   # 2026-11-28 (talk mode): the same 250 MB as the upload limit (was 200 MB)
 SIZE, FPS = "720:1280", 30
 ROLES = ("setup", "challenge", "win")
 LIMITS = {"setup": (1.0, 4.0), "challenge": (2.0, 7.0), "win": (1.5, 5.0)}
@@ -43,7 +43,7 @@ def fetch(url, dest, audio=False):
                 break
             n += len(chunk)
             if n > MAX_SOURCE_BYTES:
-                raise ValueError("Video over 200 MB")
+                raise ValueError("Video over 250 MB")
             f.write(chunk)
 
 def duration(path):
@@ -127,6 +127,8 @@ V2_ZONE_Y = V2_TOP + V2_WIN                    # 954
 FONT_NAME = "DejaVu Sans"
 GOLD_ASS = "&H0050BEF2&"                       # #F2BE50 in ASS colour order
 MAX_WORDS = 140
+TALK_MAX_WORDS, TALK_MAX_SECONDS = 650, 180.0
+TALK_MUSIC_VOL = 0.45   # music about 7 dB under his levelled voice before the dip while he speaks   # 2026-11-28 (Nick): a talk is up to 3 minutes of his own words
 
 def video_size(path):
     err = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True, text=True).stderr
@@ -154,12 +156,12 @@ def ass_time(t):
 def ass_escape(text):
     return str(text).replace("\\", "").replace("{", "(").replace("}", ")")
 
-def check_words(words, story_len):
+def check_words(words, story_len, most=MAX_WORDS):
     """Spoken words with exact times on the story timeline (from the voice service): [{start, end, text}]."""
     if not words:
         return []
-    if not isinstance(words, list) or len(words) > MAX_WORDS:
-        raise ValueError("Caption words must be a list of at most 140 words")
+    if not isinstance(words, list) or len(words) > most:
+        raise ValueError(f"Caption words must be a list of at most {most} words")
     out = []
     for w in words:
         a, z, txt = float(w.get("start", -1)), float(w.get("end", -1)), clean(w.get("text"), 24)
@@ -384,9 +386,40 @@ def pick_hook(srcs, pieces, profiles, within=None):
                 "avg_in_post": round(best_avg, 2)}
     return None
 
+# ---- Talk mode (2026-11-28, Nick): a founder talk, testimonial or cue-and-correction filmed on a phone ----
+# One continuous piece from the first spoken word to the last (nothing cut from the middle), shown whole inside the same banded
+# window (no person-tracking: a talk barely moves), HIS OWN SOUND instead of an AI voice, captions word by word from his own
+# words (current word gold), the playbook hook as on-screen text in the header, music low under him. Up to 3 minutes.
+def check_talk(job):
+    segs = job.get("segments")
+    if not (isinstance(segs, list) and len(segs) == 1 and segs[0].get("role") == "talk"):
+        raise ValueError("A talk is one part (role talk)")
+    a, z = float(segs[0].get("start", -1)), float(segs[0].get("end", -1))
+    if not (0 <= a < z) or z - a < 1.0 or z - a > TALK_MAX_SECONDS + 0.001:
+        raise ValueError(f"A talk must be 1-{TALK_MAX_SECONDS:g} seconds")
+    return segs
+
+def talk_title(hook):
+    """The playbook hook, word for word, in the header (1 or 2 lines). Refuses rather than shortening his words."""
+    t = re.sub(r"\s+", " ", str(hook or "")).strip()
+    if not t:
+        return None
+    if len(t) > 90:
+        raise ValueError("The hook is too long for the header (90 characters at most); nothing was made")
+    if len(t) <= 34:
+        return [t]
+    w = t.split(); best = None
+    for i in range(1, len(w)):
+        l1, l2 = " ".join(w[:i]), " ".join(w[i:])
+        if best is None or max(len(l1), len(l2)) < max(len(x) for x in best):
+            best = [l1, l2]
+    return best
+
 def check_story_v3(job):
     if job.get("mode") != "scout_story_short" or job.get("publishing_enabled") is not False:
         raise ValueError("Private Scout story required")
+    if job.get("talk") is True:
+        return job.get("version") if job.get("version") in VERSION_LIMITS else "long", check_talk(job), 1, frame_geometry("9:16")
     version = job.get("version")
     if version not in VERSION_LIMITS:
         raise ValueError("Version must be short or long")
@@ -673,10 +706,13 @@ def render_story_v3(job, get=fetch):
         for s in segs:
             if s["signed_url"] not in srcs:
                 srcs[s["signed_url"]] = t / f"src{len(srcs)}"; get(s["signed_url"], srcs[s["signed_url"]])
+        talk = job.get("talk") is True
+        if talk:
+            segs[0]["fit_whole"] = True       # shown whole inside the banded window, like an app recording
         pieces = story_pieces(segs, cuts)
         fits = banded_fits(srcs, pieces, g)   # refuses before anything is made if a clip can't be framed
         hook = None
-        if job.get("hook_clip") is True:      # the hook clip, framed with the same fit as the rest of its video
+        if job.get("hook_clip") is True and not talk:      # the hook clip, framed with the same fit as the rest of its video
             given = job.get("hook_pick")      # optional: seconds picked earlier (no measuring here)
             if isinstance(given, dict) and given.get("signed_url") in srcs:
                 hook = {"signed_url": given["signed_url"], "start": float(given["start"]), "end": float(given["start"]) + HOOK_CLIP_SECONDS}
@@ -692,7 +728,10 @@ def render_story_v3(job, get=fetch):
         opening_len, closing_len = duration(first), duration(last)
         video_len = opening_len + story_len + closing_len
         words = []
-        if audio.get("voice_signed_url"):
+        if talk:                               # his own words, on the talk's clock (0 = the first kept second)
+            offset = opening_len
+            words = check_words(job.get("words") or [], story_len, TALK_MAX_WORDS)
+        elif audio.get("voice_signed_url"):
             offset = float(audio.get("voice_offset", 0))
             if not 0 <= offset <= opening_len + 0.25:
                 raise ValueError("The voice must start during the opening or when the story starts")
@@ -701,10 +740,13 @@ def render_story_v3(job, get=fetch):
                 words = [w for w in words if w[1] <= cut + 0.01]
         else:
             offset = opening_len
-        for name, value in {"title": clean(job.get("title"), 40) or "CFIT METHOD", "series": clean(job.get("series"), 30) or "STAY GROUNDED",
+        title2 = talk_title(job.get("hook")) if talk else None
+        for name, value in {"title": (title2[0] if title2 else clean(job.get("title"), 40) or "CFIT METHOD"), "series": clean(job.get("series"), 30) or "STAY GROUNDED",
                             "bar": "CFIT METHOD  |  CREATIVE FITNESS NYC"}.items():
             (t / f"{name}.txt").write_text(value)
-        captions_ass_v3(t / "captions.ass", g, words, offset, "" if words else wrap(clean(job.get("hook"), 40)), "" if words else wrap(clean(job.get("payoff"), 48)),
+        if title2 and len(title2) > 1:
+            (t / "title2.txt").write_text(title2[1])
+        captions_ass_v3(t / "captions.ass", g, words, offset, "" if (words or talk) else wrap(clean(job.get("hook"), 40)), "" if words else wrap(clean(job.get("payoff"), 48)),
                         setup_end, win_start, story_len, video_len, tagline, opening_len + story_len - TAG_SECONDS,
                         tag_top if tagline else None, tag_bottom if tagline else None, cap=None)
         W, H, WIN, TOP, BAR, ZONE_Y = g["W"], g["H"], g["WIN"], g["TOP"], g["BAR"], g["ZONE_Y"]
@@ -725,7 +767,10 @@ def render_story_v3(job, get=fetch):
         story = (f"{windows};{''.join(f'[w{i}]' for i in range(n))}concat=n={n}:v=1:a=0,{held}pad={W}:{H}:0:{TOP}:color=0x0B0D26,{tag},"
                  f"drawbox=x=0:y=0:w=iw:h={TOP}:color=0x101239@1:t=fill,"
                  f"drawtext=fontfile='{FONT}':textfile='{t / 'series.txt'}':fontsize={g['series']}:fontcolor=0xF2BE50:x=(w-text_w)/2:y={int(TOP * 0.22)},"
-                 f"drawtext=fontfile='{FONT}':textfile='{t / 'title.txt'}':fontsize={g['title']}:fontcolor=white:x=(w-text_w)/2:y={int(TOP * 0.52)},"
+                 + (f"drawtext=fontfile='{FONT}':textfile='{t / 'title.txt'}':fontsize={g['title']}:fontcolor=white:x=(w-text_w)/2:y={int(TOP * 0.52)},"
+                    if not (title2 and len(title2) > 1) else
+                    f"drawtext=fontfile='{FONT}':textfile='{t / 'title.txt'}':fontsize={g['title'] - 4}:fontcolor=white:x=(w-text_w)/2:y={int(TOP * 0.44)},"
+                    f"drawtext=fontfile='{FONT}':textfile='{t / 'title2.txt'}':fontsize={g['title'] - 4}:fontcolor=white:x=(w-text_w)/2:y={int(TOP * 0.70)},")
                  + "".join(f"drawbox=x=0:y={TOP + 2 * i}:w=iw:h=2:color=black@{0.42 - 0.07 * i:.2f}:t=fill," for i in range(6)) +   # soft shadow under the header
                  f"drawbox=x=0:y={ZONE_Y - 1}:w=iw:h=1:color=0xF2BE50@0.35:t=fill,drawbox=x=0:y={ZONE_Y}:w=iw:h={GOLD_LINE}:color=0xF2BE50@1:t=fill,"
                  f"drawbox=x=0:y=ih-{BAR}:w=iw:h={BAR}:color=black@0.85:t=fill,"
@@ -733,31 +778,63 @@ def render_story_v3(job, get=fetch):
         graph = f"[0:v]{fit}[a];{story};[{n + 1}:v]{fit}[c];[a][mid][c]concat=n=3:v=1:a=0,subtitles='{t / 'captions.ass'}'[v]"
         args += ["-filter_complex", graph, "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
                  "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-movflags", "+faststart", str(silent)]
-        made = subprocess.run(args, timeout=240, capture_output=True)
+        made = subprocess.run(args, timeout=900 if talk else 240, capture_output=True)
         if made.returncode != 0:          # say why instead of a blank failure (a negative code means the system stopped it, usually out of memory)
             raise ValueError(f"The video maker stopped (code {made.returncode}, {n} pieces): {made.stderr[-160:].decode(errors='replace')}")
         vlen = duration(silent)
         # sound: Nick voice at its offset, music low under it (dipping while he speaks), levelled for social media
         voice, music = t / "voice", t / "music"
         mix = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(silent)]
-        if audio.get("voice_signed_url"):
+        if talk:                               # his own sound: the kept seconds of the talk clip, from the story start
+            s0 = segs[0]
+            subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-ss", f"{float(s0['start']):.3f}", "-t", f"{float(s0['end']) - float(s0['start']):.3f}",
+                            "-i", str(srcs[s0["signed_url"]]), "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(t / "voice.wav")], check=True, timeout=300, capture_output=True)
+            mix += ["-i", str(t / "voice.wav")]
+            if audio.get("music_signed_url"):
+                get(audio["music_signed_url"], music, True); mix += ["-stream_loop", "-1", "-i", str(music)]
+        elif audio.get("voice_signed_url"):
             get(audio["voice_signed_url"], voice, True); mix += ["-i", str(voice)]
-        if audio.get("music_signed_url"):
+        if not talk and audio.get("music_signed_url"):
             get(audio["music_signed_url"], music, True); mix += ["-stream_loop", "-1", "-i", str(music)]
-        has_v, has_m = bool(audio.get("voice_signed_url")), bool(audio.get("music_signed_url"))
+        has_v, has_m = bool(audio.get("voice_signed_url")) or talk, bool(audio.get("music_signed_url"))
         ms = int(offset * 1000)
         vcut = f"atrim=0:{cut:.3f},afade=t=out:st={max(0.0, cut - CUT_FADE):.3f}:d={CUT_FADE},asetpts=PTS-STARTPTS," if cut is not None else ""
         fade = f"afade=t=in:d=0.8,afade=t=out:st={max(0.0, vlen - 1.5):.2f}:d=1.5"
+        # talk: his phone sound is levelled first (like each music track), and the music sits about 7 dB under it (Nick: 6-8 dB)
+        vt, mvol = ("highpass=f=70,loudnorm=I=-16:TP=-2:LRA=11,", TALK_MUSIC_VOL) if talk else ("", 0.32)
         if has_v and has_m:
-            f = (f"[1:a]aformat=channel_layouts=stereo,{vcut}adelay={ms}|{ms},apad[vo];[vo]asplit=2[v1][vsc];"
-                 f"[2:a]aformat=channel_layouts=stereo,atrim=0:{vlen:.2f},loudnorm=I=-16:TP=-2:LRA=7,volume=0.32,{fade}[m];[m][vsc]sidechaincompress=threshold=0.1:ratio=1.8:attack=20:release=300[md];"
+            f = (f"[1:a]aformat=channel_layouts=stereo,{vt}{vcut}adelay={ms}|{ms},apad[vo];[vo]asplit=2[v1][vsc];"
+                 f"[2:a]aformat=channel_layouts=stereo,atrim=0:{vlen:.2f},loudnorm=I=-16:TP=-2:LRA=7,volume={mvol},{fade}[m];[m][vsc]sidechaincompress=threshold=0.1:ratio=1.8:attack=20:release=300[md];"
                  f"[v1][md]amix=inputs=2:normalize=0:duration=first,atrim=0:{vlen:.2f},loudnorm=I=-14:TP=-1.5:LRA=11[a]")
         elif has_v:
-            f = f"[1:a]aformat=channel_layouts=stereo,{vcut}adelay={ms}|{ms},apad,atrim=0:{vlen:.2f},loudnorm=I=-14:TP=-1.5:LRA=11[a]"
+            f = f"[1:a]aformat=channel_layouts=stereo,{vt}{vcut}adelay={ms}|{ms},apad,atrim=0:{vlen:.2f},loudnorm=I=-14:TP=-1.5:LRA=11[a]"
         elif has_m:
             f = f"[1:a]aformat=channel_layouts=stereo,atrim=0:{vlen:.2f},volume=0.5,{fade},loudnorm=I=-16:TP=-1.5:LRA=11[a]"
         else:
             f = f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{vlen:.2f}[a]"
         mix += ["-filter_complex", f, "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", str(out)]
-        subprocess.run(mix, check=True, timeout=120, capture_output=True)
+        subprocess.run(mix, check=True, timeout=600 if talk else 120, capture_output=True)
         return out.read_bytes()
+
+# ---- Talk mode: the sound of one phone video, small enough for speech-to-text (2026-11-28, Nick) ----
+# Free (no AI here): mono, 16 kHz, 32 kb/s MP3, about 240 KB a minute. Scout's watch step sends it to speech-to-text for the
+# words and their times. Nothing is kept on this server; nothing is posted.
+TALK_AUDIO_MAX_SECONDS = 360.0   # the whole upload (a 3-minute talk plus getting ready before and after)
+
+def talk_audio(job, get=fetch):
+    import base64
+    if job.get("mode") != "scout_talk_audio" or job.get("publishing_enabled") is not False:
+        raise ValueError("Private Scout talk audio required")
+    with tempfile.TemporaryDirectory() as td:
+        t = pathlib.Path(td)
+        src, out = t / "source", t / "talk.mp3"
+        get(job.get("signed_url"), src)
+        dur = duration(src)
+        if dur > TALK_AUDIO_MAX_SECONDS + 0.5:
+            raise ValueError(f"This video is {dur / 60:.1f} minutes long; a talk upload can be 6 minutes at most")
+        made = subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
+                               "-c:a", "libmp3lame", "-b:a", "32k", str(out)], timeout=180, capture_output=True)
+        if made.returncode != 0 or not out.exists() or out.stat().st_size < 1000:
+            raise ValueError("This video has no sound Scout can read")
+        b = out.read_bytes()
+        return {"ok": True, "duration": round(dur, 2), "audio_base64": base64.b64encode(b).decode(), "audio_bytes": len(b), "format": "mp3"}
