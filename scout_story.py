@@ -304,7 +304,7 @@ def tagline_lines(text):
     return best[1]
 VERSION_LIMITS = {
     "short": ({"setup": (1.0, 8.0), "challenge": (2.0, 15.0), "win": (1.5, 10.0)}, 30.0),   # 2026-11-04: longer stories (were 13 s and 32 s)
-    "long":  ({"setup": (2.0, 10.0), "challenge": (3.0, 25.0), "win": (4.0, 15.0)}, 45.0),
+    "long":  ({"setup": (2.0, 10.0), "challenge": (3.0, 25.0), "win": (4.0, 15.0)}, 180.0),   # 2026-12-04 (Nick): posts asked for in the chat may run up to 3:00; Scout's builder keeps every other Long at 45 s
 }
 MIN_PARTS, MAX_PARTS = 2, 12
 
@@ -788,7 +788,7 @@ def render_story_v3(job, get=fetch):
             offset = float(audio.get("voice_offset", 0))
             if not 0 <= offset <= opening_len + 0.25:
                 raise ValueError("The voice must start during the opening or when the story starts")
-            words = check_words(job.get("words") or [], video_len - offset)
+            words = check_words(job.get("words") or [], video_len - offset, MAX_WORDS if video_len <= 50 else TALK_MAX_WORDS)   # 2026-12-04: a Long up to 3:00 (chat posts) carries more spoken words
             if cut is not None:                                  # the voice ends at a word: no captions after it
                 words = [w for w in words if w[1] <= cut + 0.01]
         else:
